@@ -18,6 +18,7 @@ RUN chmod +x ./scripts/*.sh 2>/dev/null || true
 ENV SOCKET_DIR=/var/run/force \
     CONTROL_DIR=/var/run/force/control \
     STATE_FILE=/var/run/force/state.json \
+    STATS_DIR=/var/run/force \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8080

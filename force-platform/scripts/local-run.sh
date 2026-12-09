@@ -23,6 +23,7 @@ start_meters() {
   SOCKET_DIR="${RUN_DIR}/sockets" \
     CONTROL_DIR="${RUN_DIR}/sockets/control" \
     STATE_FILE="${RUN_DIR}/state.json" \
+    STATS_DIR="${RUN_DIR}/sockets" \
     "${PY}" "${ROOT}/meters/meter_sim.py" --id M-OLD \
       --socket "${RUN_DIR}/sockets/meter-old.sock" \
       --control-dir "${RUN_DIR}/sockets/control" --base-force 120 \
@@ -31,6 +32,7 @@ start_meters() {
   SOCKET_DIR="${RUN_DIR}/sockets" \
     CONTROL_DIR="${RUN_DIR}/sockets/control" \
     STATE_FILE="${RUN_DIR}/state.json" \
+    STATS_DIR="${RUN_DIR}/sockets" \
     "${PY}" "${ROOT}/meters/meter_sim.py" --id M-NEW \
       --socket "${RUN_DIR}/sockets/meter-new.sock" \
       --control-dir "${RUN_DIR}/sockets/control" --base-force 240 \
@@ -62,6 +64,7 @@ start_web() {
   SOCKET_DIR="${RUN_DIR}/sockets" \
     CONTROL_DIR="${RUN_DIR}/sockets/control" \
     STATE_FILE="${RUN_DIR}/state.json" \
+    STATS_DIR="${RUN_DIR}/sockets" \
     "${wrap[@]}" "${ROOT}/app/server.py" >"${LOG_DIR}/web.log" 2>&1 &
   echo $! > "${RUN_DIR}/web.pid"
 }
@@ -86,13 +89,15 @@ down() {
     fi
   done
   sleep 0.5
-  rm -f "${RUN_DIR}/sockets"/entry.sock* "${RUN_DIR}/state.json"
+  rm -f "${RUN_DIR}/sockets"/entry.sock* "${RUN_DIR}/state.json" \
+        "${RUN_DIR}/sockets"/stats-*.json
   echo "已停止（仪表 socket 文件保留）"
 }
 
 selftest() {
   BASE_URL=http://127.0.0.1:8080 \
   SOCKET_DIR="${RUN_DIR}/sockets" \
+  RUN_DIR="${RUN_DIR}" \
   TRACE_LOG="${RUN_DIR}/strace.log" \
   STRACE_BIN="${STRACE_BIN}" \
   STRACE_BOOTSTRAP_LOG="${BOOT_STRACE_LOG}" \

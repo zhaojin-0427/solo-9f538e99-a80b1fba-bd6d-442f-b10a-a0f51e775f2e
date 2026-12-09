@@ -16,6 +16,8 @@
   .badge { padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; }
   .badge.legacy { background:#7f1d1d; color:#fecaca; }
   .badge.fixed { background:#064e3b; color:#a7f3d0; }
+  .badge.optimized { background:#1e3a8a; color:#bfdbfe; }
+  .badge.legacy-stats { background:#475569; color:#e2e8f0; }
   .badge.old { background:var(--old); color:#fff7ed; }
   .badge.new { background:var(--new); color:#ecfdf5; }
   .muted { color:var(--mut); font-size:12px; }
@@ -56,6 +58,7 @@
   <h1>测力台看板</h1>
   <span id="modeBadge" class="badge">…</span>
   <span id="targetBadge" class="badge">…</span>
+  <span id="statsBadge" class="badge">…</span>
   <span class="muted">服务 PID：<b id="pid">-</b> · 共享入口：<code id="entry">-</code></span>
   <span class="muted" id="legacyPeer"></span>
 </header>
@@ -88,8 +91,12 @@
       <button class="btn-blue" onclick="calibrate()">执行校准（力值 + 零点）</button>
     </div>
     <h2 style="margin-top:18px">仪表连接统计</h2>
+    <div class="row" style="margin:0 0 8px">
+      <button class="btn-blue" id="statsBtn" onclick="toggleStats()">切换统计方式</button>
+      <span class="muted" id="statsMeta">–</span>
+    </div>
     <table id="meterStats"><thead><tr>
-      <th>仪表号</th><th>累计建连</th><th>当前连接</th><th>被拒(满两路)</th><th>成功读数</th><th>挂起</th>
+      <th>仪表号</th><th>状态</th><th>累计建连</th><th>当前连接</th><th>被拒(满两路)</th><th>成功读数</th><th>挂起</th>
     </tr></thead><tbody></tbody></table>
   </section>
 
@@ -108,6 +115,7 @@
 
 <script>
 let timer = null;
+let statsMode = 'legacy';
 function log(msg, cls='') {
   const el = document.getElementById('log');
   const d = document.createElement('div');
@@ -126,32 +134,73 @@ function meterTag(m) {
 }
 async function refreshState() {
   const s = await api('/api/state');
+  statsMode = s.stats_mode || 'legacy';
   const mb = document.getElementById('modeBadge');
   mb.textContent = s.mode === 'legacy' ? '模式：故障版 legacy（长连接复用）' : '模式：修复版 fixed（每请求新连接）';
   mb.className = 'badge ' + s.mode;
   const tb = document.getElementById('targetBadge');
   tb.textContent = '入口指向：' + (s.target || '?');
   tb.className = 'badge ' + (s.target === 'M-NEW' ? 'new' : 'old');
+  const sb = document.getElementById('statsBadge');
+  sb.textContent = statsMode === 'optimized'
+    ? '统计：优化（读审计文件，零连接）' : '统计：旧方式（STAT 探针，占一路）';
+  sb.className = 'badge ' + (statsMode === 'optimized' ? 'optimized' : 'legacy-stats');
   document.getElementById('pid').textContent = s.pid;
   document.getElementById('entry').textContent = s.entry.dest + ' → ' + s.entry.target;
   document.getElementById('legacyPeer').innerHTML = s.legacy_peer
     ? 'legacy 长连接实际对端：' + meterTag(s.legacy_peer) : '';
+  document.getElementById('statsBtn').textContent =
+    statsMode === 'optimized' ? '切回旧统计方式（STAT 探针）'
+                              : '启用优化统计（零连接）';
+  document.getElementById('statsMeta').textContent =
+    statsMode === 'optimized'
+      ? '每 3 秒免连接读取仪表审计文件；切换不影响 PID'
+      : '每 3 秒各开一条 STAT 探针；两路都忙时可能读不到计数';
   refreshStats();
 }
+function counter(v) { return (v === undefined || v === null) ? '—' : v; }
 async function refreshStats() {
-  const stats = await api('/api/meters');
+  let stats;
+  try { stats = await api('/api/meters'); }
+  catch (e) {
+    document.querySelector('#meterStats tbody').innerHTML =
+      '<tr><td colspan=7 class="err">统计读取失败：' + e.message + '</td></tr>';
+    return;
+  }
   const tb = document.querySelector('#meterStats tbody');
   tb.innerHTML = '';
   for (const [id, st] of Object.entries(stats)) {
     const tr = document.createElement('tr');
-    if (st.error) { tr.innerHTML = '<td>'+id+'</td><td colspan=5 class="err">'+st.error+'</td>'; }
-    else {
-      tr.innerHTML = '<td>'+meterTag(id)+'</td><td>'+st.connections_total+
-        '</td><td>'+st.connections_active+'</td><td>'+st.connections_rejected+
-        '</td><td>'+st.reads_total+'</td><td>'+st.held_total+'</td>';
+    let status;
+    if (st.available === true || (st.available === undefined && !st.error)) {
+      status = '<span class="ok">在线</span>';
+    } else if (st.error === 'FULL') {
+      status = '<span class="warn">两路占满，旧探针读不到</span>';
+    } else {
+      status = '<span class="err">不可用</span>';
     }
+    if (st.detail) status += '<div class="muted">' + st.detail + '</div>';
+    else if (st.note) status += '<div class="muted">' + st.note + '</div>';
+    if (st.available === false && st.source === 'audit') {
+      status += '<div class="muted">以下为最后一次已知计数</div>';
+    }
+    const cls = st.available === false ? ' style="opacity:.55"' : '';
+    tr.innerHTML = '<td>'+meterTag(id)+'</td><td'+cls+'>'+status+'</td>' +
+      '<td>'+counter(st.connections_total)+'</td>' +
+      '<td>'+counter(st.connections_active)+'</td>' +
+      '<td>'+counter(st.connections_rejected)+'</td>' +
+      '<td>'+counter(st.reads_total)+'</td>' +
+      '<td>'+counter(st.held_total)+'</td>';
     tb.appendChild(tr);
   }
+}
+async function toggleStats() {
+  const next = statsMode === 'optimized' ? 'legacy' : 'optimized';
+  try {
+    const r = await api('/api/stats/mode', {method:'POST', body:JSON.stringify({mode:next})});
+    log('统计方式已切换为 ' + next + '（服务 PID 仍为 ' + r.pid + '）', 'ok');
+    refreshState();
+  } catch (e) { log('切换统计方式失败：' + e.message, 'err'); }
 }
 async function readOnce() {
   try {

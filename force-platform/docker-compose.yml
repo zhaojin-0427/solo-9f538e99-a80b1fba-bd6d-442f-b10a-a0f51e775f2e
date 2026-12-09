@@ -47,6 +47,10 @@ services:
       - SYS_PTRACE        # 允许容器内 strace 看板进程，复现旧连接供数
     security_opt:
       - seccomp:unconfined
+    environment:
+      # 优化统计：读仪表写入同一卷的审计文件，查询不再占用仪表通道
+      STATS_DIR: /var/run/force
+      STATS_STALE_SECONDS: "2.0"
     depends_on:
       - meter-old
       - meter-new
@@ -57,7 +61,7 @@ services:
       retries: 10
     restart: unless-stopped
 
-  # 一键自测：错读复现 / 修复换机 / 回退 / 挂起连读 / 校准
+  # 一键自测：错读复现 / 修复换机 / 回退 / 挂起连读 / 校准 / 优化统计
   selftest:
     build: .
     profiles: ["test"]
@@ -68,6 +72,8 @@ services:
       - SYS_PTRACE
     security_opt:
       - seccomp:unconfined
+    environment:
+      STATS_STALE_SECONDS: "2.0"
     depends_on:
       - web
 

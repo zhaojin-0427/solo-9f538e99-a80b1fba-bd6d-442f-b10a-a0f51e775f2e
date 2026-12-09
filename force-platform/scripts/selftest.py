@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -20,6 +21,11 @@ BASE = os.environ.get("BASE_URL", "http://127.0.0.1:8080")
 SOCKET_DIR = os.environ.get("SOCKET_DIR", "/var/run/force")
 STRACE = os.environ.get("STRACE_BIN", "strace")
 TRACE_LOG = os.environ.get("TRACE_LOG", "/tmp/strace-selftest.log")
+# 本机联调时提供仪表 PID 文件所在目录，供 J 阶段模拟仪表停机
+RUN_DIR = os.environ.get("RUN_DIR")
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "app"))
 
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 results: list[dict] = []
@@ -370,6 +376,155 @@ def phase_i_channel_limit() -> None:
           f"active={stats.get('connections_active')}")
 
 
+def phase_j_optimized_stats(pid: int) -> None:
+    print("\n=== 阶段 J：优化统计（看板在线切换/零连接/满两路可读/停机识别）===")
+    import socket
+    import threading
+
+    # 回到 fixed + 新机，避免 legacy 长连接干扰占用数
+    call("POST", "/api/point", {"target": "M-NEW"})
+    call("POST", "/api/fix")
+
+    # J1 旧方式：/api/meters 自身占一路（探针），且可读计数
+    before = call("GET", "/api/meters")
+    legacy_mode = call("GET", "/api/state")["stats_mode"]
+    check("J1 默认统计方式为旧 STAT 探针",
+          legacy_mode == "legacy"
+          and before["M-NEW"].get("source") == "probe",
+          f"stats_mode={legacy_mode}")
+
+    # J2 在线切换：接口成功、PID 不变、状态持久
+    c1 = call("POST", "/api/stats/mode", {"mode": "optimized"})
+    st = call("GET", "/api/state")
+    check("J2 在线切到优化统计且 PID 不变",
+          c1["ok"] and st["stats_mode"] == "optimized" and st["pid"] == pid,
+          f"stats_mode={st['stats_mode']} pid={st['pid']}（原 {pid}）")
+
+    # J3 10 个看板页面按页面原频率（3s）持续刷新统计 15 秒
+    base = call("GET", "/api/meters")
+    base_totals = {m: base[m]["connections_total"] for m in base}
+    base_rej = {m: base[m]["connections_rejected"] for m in base}
+    stop = time.monotonic() + 15.0
+    errors: list[str] = []
+
+    def _page() -> None:
+        while time.monotonic() < stop:
+            try:
+                call("GET", "/api/meters")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+            time.sleep(3.0)  # 看板页面原有刷新频率
+
+    threads = [threading.Thread(target=_page) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    after = call("GET", "/api/meters")
+    check("J3 10 看板按原频率 15 秒刷新统计无失败", not errors,
+          f"错误={len(errors)}，总计查询≈{10 * (15 // 3 + 1)} 次")
+    check("J4 两台表建连与拒连计数不因查询增加",
+          all(after[m]["connections_total"] == base_totals[m]
+              and after[m]["connections_rejected"] == base_rej[m]
+              for m in base),
+          f"new={after['M-NEW']['connections_total']} "
+          f"old={after['M-OLD']['connections_total']}")
+
+    # J5 满两路仍能看到当前占用数与全部累计计数
+    path = os.path.join(SOCKET_DIR, "meter-new.sock")
+    conns = []
+    try:
+        for _ in range(2):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(3)
+            s.connect(path)
+            conns.append(s)
+            time.sleep(0.05)
+        full = call("GET", "/api/meters")["M-NEW"]
+        check("J5 满两路时仍能看到占用数/建连/拒连/读数/挂起",
+              full.get("available") is True
+              and full.get("connections_active") == 2
+              and all(k in full for k in ("connections_total",
+                                          "connections_rejected",
+                                          "reads_total", "held_total")),
+              f"active={full.get('connections_active')} "
+              f"total={full.get('connections_total')} "
+              f"rejected={full.get('connections_rejected')}")
+
+        # J6 通道放行后 500ms 内可查到新占用数
+        t0 = time.monotonic()
+        conns[0].close()
+        seen = None
+        while time.monotonic() - t0 < 1.0:
+            st_now = call("GET", "/api/meters")["M-NEW"]
+            if st_now.get("connections_active") is not None \
+                    and st_now["connections_active"] <= 1:
+                seen = (time.monotonic() - t0) * 1000
+                break
+            time.sleep(0.02)
+        check("J6 放行后 500ms 内可查到新占用数",
+              seen is not None and seen < 500,
+              f"刷新延迟={seen:.0f}ms" if seen is not None else "超时未更新")
+    finally:
+        for s in conns:
+            s.close()
+
+    # J7 原 STAT 命令照常可用（直接连仪表 socket，不经看板）
+    from meter_client import MeterClient  # noqa: PLC0415
+    try:
+        stat = MeterClient(path).stat()
+        check("J7 原 Unix socket STAT 命令照常可用",
+              stat.get("meter_id") == "M-NEW"
+              and "connections_total" in stat, str(stat)[:100])
+    except Exception as exc:  # noqa: BLE001
+        check("J7 原 Unix socket STAT 命令照常可用", False, str(exc))
+
+    # J8/J9 仪表停机满 2 秒后刷新页面：该表不可用，另一台照常显示
+    meter_stop("M-OLD")
+    deadline = time.monotonic() + 3.5  # 停机后满 2 秒再刷新
+    st_down = {}
+    while time.monotonic() < deadline:
+        st_down = call("GET", "/api/meters")
+        if st_down["M-OLD"].get("available") is False:
+            break
+        time.sleep(0.1)
+    check("J8 仪表停机满 2 秒后标为不可用",
+          st_down["M-OLD"].get("available") is False
+          and st_down["M-OLD"].get("error") == "UNAVAILABLE",
+          str(st_down.get("M-OLD", {}).get("detail"))
+          or str(st_down.get("M-OLD", {})[:80]))
+    check("J9 另一台仪表照常显示可用",
+          st_down["M-NEW"].get("available") is True
+          and st_down["M-NEW"].get("connections_total") is not None,
+          f"new available={st_down['M-NEW'].get('available')} "
+          f"total={st_down['M-NEW'].get('connections_total')}")
+
+    # 切回旧方式仍可用（满两路时优雅降级），最后恢复优化方式
+    call("POST", "/api/stats/mode", {"mode": "legacy"})
+    probe = call("GET", "/api/meters")
+    check("J10 切回旧统计方式后 STAT 探针照常工作",
+          probe["M-NEW"].get("source") == "probe"
+          and probe["M-OLD"].get("source") == "probe",
+          f"new={probe['M-NEW'].get('error', 'ok')} "
+          f"old={probe['M-OLD'].get('error', 'ok')}")
+    call("POST", "/api/stats/mode", {"mode": "optimized"})
+
+
+def meter_stop(meter: str) -> None:
+    """停掉容器外本机联调场景的仪表进程（Compose 场景由容器重启策略兜底）。"""
+    run_dir = os.environ.get("RUN_DIR")
+    if not run_dir:
+        skip("J8 仪表停机模拟", "未提供 RUN_DIR，跳过停机子进程操作")
+        return
+    pid_file = os.path.join(run_dir,
+                            meter.lower().replace("m-", "meter-") + ".pid")
+    try:
+        pid = int(open(pid_file, encoding="utf-8").read().strip())
+        os.kill(pid, signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+
+
 def main() -> int:
     wait_ready()
     pid = call("GET", "/api/state")["pid"]
@@ -381,6 +536,7 @@ def main() -> int:
     phase_g_pid_and_continuity(pid)
     phase_h_calibrate()
     phase_i_channel_limit()
+    phase_j_optimized_stats(pid)
 
     summary = os.environ.get("SUMMARY_FILE")
     if summary:

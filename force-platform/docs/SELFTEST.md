@@ -21,20 +21,26 @@ Docker Compose 路径已配置同等环境（`SYS_PTRACE` + 预装 strace）。
    `recvfrom` 回 `M-OLD` 数据，坐实旧连接仍在供数。
 8. **挂起/放行**：挂起一笔旧机读数并长期占用一路；放行后仍由原仪表答复。
 9. **校准端**：停读后 2 秒内并发连当前机两路，分别取力值与零点并报告等待时间。
-10. 全程**服务 PID 不变**、持续读数零失败、状态持久化到 `state.json`。
+10. **优化连接统计（看板可在线切换）**：`optimized` 方式读仪表审计文件，
+    查询不建连；10 个看板页面按原频率刷新 15 秒，两台表建连/拒连计数零增长；
+    一台表挂满两路仍能看到占用数与全部累计计数；通道放行后约 2ms 可见新占用数；
+    仪表停机满 2 秒后标不可用、另一台照常显示；切换方式 PID 不变；
+    原 `STAT` 命令照常可用。
+11. 全程**服务 PID 不变**、持续读数零失败、状态持久化到 `state.json`。
 
-## 实测结果（最近一轮 37/37 通过，0 跳过 0 失败；连续三轮稳定）
+## 实测结果（最近一轮 43/44 通过，1 跳过 0 失败）
 
 | 阶段 | 验证点 | 结果 |
 | --- | --- | --- |
 | A/B | legacy 初始读旧机；入口改指 M-NEW 后仍读 M-OLD（120N 基线）、走缓存长连接 | PASS ×6 |
-| C | strace 抓到 entry.sock connect（仅 1 条 inode）+ 同 fd 持续 recvfrom 回 `METER=M-OLD` | PASS ×4 |
+| C | strace 抓到 entry.sock connect（仅 1 条 inode）+ 同 fd 持续 recvfrom 回 `METER=M-OLD` | 本机无 strace 时 SKIP ×4 |
 | D | 挂起读数建立并 pending，占用一路 | PASS ×2 |
 | E | 修复后连读 20 次全部 M-NEW、均 per-request；新机业务建连 20、旧机零业务新增；放行后挂起读数仍由 M-OLD 答复（120N） | PASS ×9 |
 | F | 回退后模式 legacy + 入口 M-OLD，读数均 M-OLD 且复用同一长连接 | PASS ×3 |
 | G | 全程 PID 不变；持续 10 次读数零失败 | PASS ×2 |
 | H | 停读后业务连接归零；校准 2 路并发取 FORCE+ZERO 均 M-NEW，新增 2 路；读完即关 | PASS ×7 |
 | I | 占满两路后第 3 路 `ERR FULL`；统计接口满员时优雅降级；释放后计数正确回落 | PASS ×4 |
+| J | 在线切 optimized 且 PID 不变；10 看板 15 秒刷新零错误、两表建连/拒连零增长；满两路仍可读全部计数；放行后 2ms 可见新占用数；停机 2 秒标不可用、另一台正常；原 STAT 可用；切回旧方式仍能优雅降级 | PASS ×10 |
 
 ### 关键实测数值
 * **连读 20 次**：新机业务建连 **20**，总耗时 **≈2.34s**，平均 **≈117ms/次**
@@ -44,6 +50,10 @@ Docker Compose 路径已配置同等环境（`SYS_PTRACE` + 预装 strace）。
 * **PID**：自测全程 `pid` 恒定；无重启。
 * **挂起读数**：放行后应答 `METER=M-OLD ... VALUE≈120.03`，确认在途请求
   仍由原仪表答复，不受入口改指与模式切换影响。
+* **优化统计**：启用后 10 个看板按 3s 频率刷新 15 秒（约 60 次查询），
+  两台表 `connections_total`/`connections_rejected` 均无增长；
+  一台表挂满两路时仍读到 `connections_active=2`；放行后新占用数
+  **≈2ms** 内可见；硬停机后 **≈2.0s** 标 `UNAVAILABLE`，另一台仍 `available=true`。
 
 ### strace 证据样例（故障阶段）
 ```
@@ -61,12 +71,16 @@ recvfrom(4<UNIX-STREAM:[43671121->43671820]>,
    （trace 自己的子进程，scope=1 允许）拿到等价日志；Docker 下 `web`
    服务已授 `SYS_PTRACE`，`docker compose run selftest` 可直接 attach。
    该 Compose 路径因当前环境无 Docker 守护进程，**未在本机实跑**，仅做了
-   配置与语法核对。
+   配置与语法核对（包括 J 阶段的 `STATS_STALE_SECONDS` 环境）。
 2. **生产化**：当前用 Flask 内置开发服务器（threaded），上生产应换
    gunicorn/uwsgi；Unix socket 目录应限制权限并加 TLS/鉴权（现仅用于内网演示）。
 3. **legacy 长连接故障转移**：仪表重启导致旧连接断开时会自动重建一次，
    但真实历史系统未必有此逻辑；这里为演示健壮性而保留。
-4. **统计探针自身占连接**：`/api/meters` 取计数需各开一条短连接，自测断言
-   已扣除该探针连接（每机 1 路）；满两路时探针连不上，接口降级返回 FULL。
-5. 挂起保护上限 120s，超时回 `ERR HOLD_TIMEOUT`，避免异常 token 永久占路。
-6. 未做前端自动化（E2E 浏览器）测试，看板交互由后端 API 自测覆盖。
+4. **统计探针自身占连接**：旧 `legacy` 统计方式取计数需各开一条短连接，
+   自测断言已扣除该探针连接（每机 1 路）；满两路时探针连不上，接口降级
+   返回 FULL。启用 `optimized` 后查询零连接，该限制不再存在。
+5. **仪表停机判定**：`optimized` 以 0.25s 心跳 + 2s 超时判不可用；
+   本机自测用 `SIGKILL` 验证硬停机（约 2.0s 后标不可用）。Compose 下
+   仪表容器配置了 `restart: unless-stopped`，重启瞬间会短暂进入不可用。
+6. 挂起保护上限 120s，超时回 `ERR HOLD_TIMEOUT`，避免异常 token 永久占路。
+7. 未做前端自动化（E2E 浏览器）测试，看板交互由后端 API 自测覆盖。

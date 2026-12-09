@@ -14,6 +14,10 @@
   POST /api/fix          启用修复（切 fixed 模式，丢弃旧长连接）
   POST /api/rollback     回退（切 legacy 模式并把入口指回旧机）
   GET  /api/meters       两台仪表自报的连接统计
+                         统计方式由 stats_mode 决定，可在线切换：
+                           legacy    —— 每台开一条 STAT 探针（会占一路）
+                           optimized —— 读仪表审计文件（零连接，满两路也可读）
+  POST /api/stats/mode   切换统计方式 {mode: legacy|optimized}
   POST /api/hold         挂起一笔读数 {token}，连接保持打开
   POST /api/hold/release {token}  放行挂起读数（写控制目录）
   GET  /api/hold/<token> 查看挂起读数结果
@@ -38,6 +42,12 @@ CONTROL_DIR = os.environ.get("CONTROL_DIR", "/var/run/force/control")
 STATE_FILE = os.environ.get("STATE_FILE", "/var/run/force/state.json")
 CALIBRATE_TIMEOUT = float(os.environ.get("CALIBRATE_TIMEOUT", "2.0"))
 
+# 优化统计：仪表审计文件与心跳超时
+STATS_DIR = os.environ.get("STATS_DIR", SOCKET_DIR)
+STATS_STALE_SECONDS = float(os.environ.get("STATS_STALE_SECONDS", "2.0"))
+
+STATS_MODES = ("legacy", "optimized")
+
 METER_OLD = "M-OLD"
 METER_NEW = "M-NEW"
 METER_FILES = {METER_OLD: "meter-old.sock", METER_NEW: "meter-new.sock"}
@@ -59,6 +69,7 @@ def _default_state() -> dict:
     return {
         "mode": "legacy",          # legacy=故障版（缓存长连接）/ fixed=修复版
         "target": METER_OLD,       # 入口应指向的仪表
+        "stats_mode": "legacy",    # legacy=STAT 探针 / optimized=审计文件
         "history": [],             # 指向/模式变更留痕
     }
 
@@ -69,6 +80,8 @@ def load_state() -> dict:
             state = json.load(fh)
         for key, val in _default_state().items():
             state.setdefault(key, val)
+        if state.get("stats_mode") not in STATS_MODES:
+            state["stats_mode"] = "legacy"
         return state
     except (FileNotFoundError, json.JSONDecodeError):
         return _default_state()
@@ -269,6 +282,7 @@ def api_state():
     return jsonify({
         "mode": state["mode"],
         "target": state["target"],
+        "stats_mode": state["stats_mode"],
         "pid": os.getpid(),
         "entry": resolve_entry(),
         "legacy_peer": _legacy_peer,
@@ -337,17 +351,113 @@ def api_rollback():
 
 @app.get("/api/meters")
 def api_meters():
+    state = load_state()
+    if state["stats_mode"] == "optimized":
+        return jsonify(read_meters_audit())
+    return jsonify(read_meters_probe())
+
+
+def read_meters_probe() -> dict:
+    """旧统计方式：给每台仪表各开一条 STAT 探针连接。
+
+    查询本身占用一路通道，满两路时探针连不上，只能降级返回 FULL。
+    """
     out = {}
     for meter, fname in METER_FILES.items():
         try:
-            out[meter] = MeterClient(os.path.join(SOCKET_DIR, fname)).stat()
+            data = MeterClient(os.path.join(SOCKET_DIR, fname)).stat()
+            data["source"] = "probe"
+            data["available"] = True
+            out[meter] = data
         except MeterFull as exc:
             # 满两路时无法再开探针连接，返回已知状态而非 500
             out[meter] = {"meter_id": meter, "error": "FULL",
-                          "detail": str(exc), "note": "两路占满，计数暂不可读"}
+                          "detail": str(exc), "note": "两路占满，计数暂不可读",
+                          "source": "probe", "available": None}
         except (MeterError, OSError) as exc:
-            out[meter] = {"meter_id": meter, "error": str(exc)}
-    return jsonify(out)
+            out[meter] = {"meter_id": meter, "error": str(exc),
+                          "source": "probe", "available": False}
+    return out
+
+
+def stats_file(meter: str) -> str:
+    return os.path.join(STATS_DIR, f"stats-{meter}.json")
+
+
+def read_meters_audit() -> dict:
+    """优化统计方式：直接读仪表审计文件，不建立任何连接。
+
+    仪表每次通道变化都原子重写该文件，并每 0.25s 心跳一次时间戳；
+    心跳超时（默认 2s）或仪表声明 running=false 即判定不可用。
+    成功时保留原有计数字段，另加 available/source/stale_seconds。
+    """
+    out = {}
+    for meter in METER_FILES:
+        path = stats_file(meter)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            out[meter] = {"meter_id": meter, "available": False,
+                          "error": "UNAVAILABLE", "source": "audit",
+                          "detail": "未找到审计文件（仪表可能从未启动）"}
+            continue
+        except (OSError, json.JSONDecodeError) as exc:
+            out[meter] = {"meter_id": meter, "available": False,
+                          "error": "UNAVAILABLE", "source": "audit",
+                          "detail": f"审计文件不可读: {exc}"}
+            continue
+        age = max(0.0, time.time() - float(data.get("updated_at", 0.0)))
+        if not data.get("running", True):
+            detail = "仪表已停机（running=false）"
+        elif age > STATS_STALE_SECONDS:
+            detail = f"心跳超时（{age*1000:.0f}ms 未更新，上限 " \
+                     f"{STATS_STALE_SECONDS*1000:.0f}ms）"
+        else:
+            detail = None
+        available = detail is None
+
+        # 沿用原有计数字段；不可用时仍附最后一次已知值，供页面参考
+        entry = {
+            "meter_id": data.get("meter_id", meter),
+            "socket": data.get("socket"),
+            "connections_total": data.get("connections_total"),
+            "connections_active": data.get("connections_active"),
+            "connections_rejected": data.get("connections_rejected"),
+            "reads_total": data.get("reads_total"),
+            "held_total": data.get("held_total"),
+            "max_channels": data.get("max_channels"),
+            "ready_delay_ms": data.get("ready_delay_ms"),
+            "source": "audit",
+            "available": available,
+            "stale_seconds": round(age, 3),
+        }
+        if not available:
+            entry["error"] = "UNAVAILABLE"
+            entry["detail"] = detail
+            entry["note"] = "仪表不可用，以下为最后一次已知计数"
+        out[meter] = entry
+    return out
+
+
+@app.post("/api/stats/mode")
+def api_stats_mode():
+    """在线切换统计方式；只改读统计的来源，不重建任何连接，PID 不变。"""
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode")
+    if mode not in STATS_MODES:
+        return jsonify({"error": f"mode 必须是 {list(STATS_MODES)}"}), 400
+    with _state_lock:
+        state = load_state()
+        old = state["stats_mode"]
+        state["stats_mode"] = mode
+        _record(state, "stats_mode", {"from": old, "to": mode})
+        save_state(state)
+    return jsonify({
+        "ok": True,
+        "stats_mode": mode,
+        "pid": os.getpid(),
+    })
 
 
 # ---------------------------------------------------------------------- #

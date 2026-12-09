@@ -21,12 +21,36 @@
 
 * **两台常驻仪表**：`meters/meter_sim.py`，各监听独立 Unix socket，最多接受
   2 路并发连接（第 3 路回 `ERR FULL`），建连后 100ms 内 `READ` 返回
-  `NOT_READY`，满窗口后才供数。
+  `NOT_READY`，满窗口后才供数。每台还把连接计数原子写入
+  `stats-<meter_id>.json` 并带心跳，供看板免连接读取。
 * **共享入口**：`entry.sock` 是指向某台仪表 socket 的符号链接，
   `/api/point` 通过 `symlink + os.replace` 原子改指；已建立的旧连接不受影响。
 * **两种读模式**：
   * `legacy`（故障版）：进程内缓存一条长连接永久复用 → 改指后仍读旧机；
   * `fixed`（修复版）：每次读请求新建连接，建连时才解析入口，读完即关。
+
+## 连接统计的两种方式（看板可在线切换）
+
+值班员用看板上的连接统计判断“何时能开始校准”（仪表每台只有两路）。
+旧统计方式 `legacy` 每次查询都要给两台表各开一条 `STAT` 探针，
+**查询本身占一路**；一台表挂满两路时探针也连不上，反而看不到计数。
+
+`optimized` 方式不改 `/api/meters` 路径和原有计数字段，只把数据来源换成
+仪表写入同目录卷的审计文件 `stats-<meter_id>.json`：
+
+* 仪表在任何通道变化（accept / 拒绝 / 断开）时立即原子重写该文件，
+  另以 0.25s 心跳刷新时间戳；查询只做文件读取，**不建立任何连接**；
+* 因此满两路时仍能看到 `connections_active` 及
+  `connections_total` / `connections_rejected` / `reads_total` / `held_total`；
+* 通道放行或补挂后新占用数在秒级内可见（实测 ~2ms）；
+* 心跳超过 `STATS_STALE_SECONDS`（默认 2s）未更新，或仪表正常停机写了
+  `running=false`，该表即标 `available=false` / `error=UNAVAILABLE`，
+  另一台照常显示；
+* 仪表之间的 `STAT` 行协议命令保持不变，仍可直接连 socket 查询。
+
+切换方式：看板“仪表连接统计”卡片上的按钮，或
+`POST /api/stats/mode {"mode": "legacy"|"optimized"}`。切换持久化到
+`state.json`，**看板与仪表进程 PID 均不变**。
 
 ## 目录
 ```
@@ -68,7 +92,8 @@ scripts/local-run.sh down
 | `POST /api/point` `{target}` | 改入口指向 `M-OLD`/`M-NEW` |
 | `POST /api/fix` | 启用修复：丢旧长连接，切每请求新连接 |
 | `POST /api/rollback` | 回退：入口指回 M-OLD，恢复 legacy 长连接 |
-| `GET /api/meters` | 两机建连/在读/被拒/读数/挂起统计 |
+| `GET /api/meters` | 两机建连/在读/被拒/读数/挂起统计（按 `stats_mode` 取数） |
+| `POST /api/stats/mode` `{mode}` | 在线切换统计方式 `legacy`/`optimized`，PID 不变 |
 | `POST /api/hold` `{token}` | 挂起一笔读数，连接保持打开占一路 |
 | `POST /api/hold/release` `{token}` | 放行，原仪表答复 |
 | `GET /api/hold/<token>` | 挂起状态 |
